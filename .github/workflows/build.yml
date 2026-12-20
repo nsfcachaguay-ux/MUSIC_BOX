@@ -34,7 +34,7 @@ jobs:
       - name: Instalar Buildozer
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install buildozer==1.6.0 python-for-android==2026.5.9 Cython==0.29.36
+          python -m pip install buildozer==1.6.0 python-for-android==2026.5.9 Cython==0.29.36 pip==25.3
           python - <<'PY'
           from pathlib import Path
           import buildozer.targets.android as android_target
@@ -46,6 +46,16 @@ jobs:
           if old not in source:
               raise RuntimeError("Buildozer build-tools parsing code not found")
           target_path.write_text(source.replace(old, new))
+
+          import pythonforandroid.build as p4a_build
+
+          p4a_path = Path(p4a_build.__file__)
+          p4a_source = p4a_path.read_text()
+          p4a_old = '"source venv/bin/activate && pip install -U pip"'
+          p4a_new = '"source venv/bin/activate && pip install pip==25.3"'
+          if p4a_old not in p4a_source:
+              raise RuntimeError("python-for-android pip upgrade code not found")
+          p4a_path.write_text(p4a_source.replace(p4a_old, p4a_new))
           PY
 
       - name: Compilar Music Box
