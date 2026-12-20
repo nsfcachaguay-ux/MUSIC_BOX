@@ -13,6 +13,7 @@ android.permissions = INTERNET,READ_MEDIA_AUDIO,READ_MEDIA_IMAGES,READ_EXTERNAL_
 android.api = 35
 android.minapi = 23
 android.ndk = 27c
+android.build_tools_version = 35.0.0
 android.accept_sdk_license = True
 android.archs = arm64-v8a, armeabi-v7a
 android.allow_backup = True
