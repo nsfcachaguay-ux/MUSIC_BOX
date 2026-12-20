@@ -1,4 +1,3 @@
-
 name: Compilar APK Android
 
 on:
@@ -38,8 +37,14 @@ jobs:
           python -m pip install buildozer==1.5.0 Cython==0.29.36
 
       - name: Compilar Music Box
-        working-directory: Music Box APK
-        run: buildozer -v android debug
+        run: |
+          build_dir="$RUNNER_TEMP/musicbox"
+          mkdir -p "$build_dir"
+          cp -a "Music Box APK/." "$build_dir/"
+          cd "$build_dir"
+          buildozer -v android debug
+          mkdir -p "$GITHUB_WORKSPACE/Music Box APK/bin"
+          cp bin/*.apk "$GITHUB_WORKSPACE/Music Box APK/bin/"
 
       - name: Guardar APK
         uses: actions/upload-artifact@v4
