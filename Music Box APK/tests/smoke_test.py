@@ -76,9 +76,11 @@ spec = (ROOT / 'buildozer.spec').read_text(encoding='utf-8')
 android_requirements = (ROOT / 'requirements-android.txt').read_text(encoding='utf-8')
 for dependency in ('ffpyplayer', 'requests', 'certifi'):
     assert dependency in spec and dependency in android_requirements, f'Falta dependencia Android: {dependency}'
-for permission in ('INTERNET', 'CAMERA', 'READ_MEDIA_IMAGES', 'READ_EXTERNAL_STORAGE', 'WRITE_EXTERNAL_STORAGE'):
+for permission in ('INTERNET', 'CAMERA'):
     assert permission in spec, f'Falta permiso Android: {permission}'
-for needle in ('def on_start', 'request_permissions(permissions)', 'ACTION_OPEN_DOCUMENT',
+for permission in ('READ_MEDIA_IMAGES', 'READ_MEDIA_AUDIO', 'READ_EXTERNAL_STORAGE', 'WRITE_EXTERNAL_STORAGE'):
+    assert permission not in spec, f'El selector SAF no debe requerir permiso amplio: {permission}'
+for needle in ('def on_start', "request_permissions(['android.permission.CAMERA'])", 'ACTION_OPEN_DOCUMENT',
                'def _on_android_photo_result', 'def local_artwork'):
     assert needle in source, f'Falta integración Android: {needle}'
 print('OK: backend de audio, letras en red, permisos y selector nativo Android verificados estáticamente.')

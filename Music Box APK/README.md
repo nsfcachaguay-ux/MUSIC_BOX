@@ -89,7 +89,7 @@ python main.py
 
 ## Android
 
-El proyecto incluye `buildozer.spec` con ffpyplayer para el audio, permisos de Internet, archivos multimedia y cámara. Al iniciar se solicitan los permisos de cámara e imágenes adecuados a la versión de Android. La galería abre el selector de documentos del sistema (compatible con almacenamiento limitado); las fotos elegidas se copian al almacenamiento privado de Music Box. Plyer usa la cámara nativa. Las canciones MP3 y M4A locales muestran sus etiquetas y carátulas incrustadas cuando existen.
+El proyecto usa el selector nativo de Android (Storage Access Framework) para importar música, letras e imágenes sin solicitar acceso general al almacenamiento. Los archivos seleccionados se copian al espacio privado de la aplicación para que sigan disponibles sin conexión. La reproducción usa el decodificador multimedia nativo de Android, incluidos los previews AAC/M4A de iTunes. La cámara solicita el permiso `CAMERA` cuando se usa. Plyer usa la cámara nativa, y las canciones MP3/M4A locales muestran etiquetas y carátulas incrustadas cuando existen. Desde Linux/WSL con Buildozer instalado:
 
 ```bash
 buildozer android debug
@@ -118,6 +118,7 @@ python -m py_compile main.py
 python tests/smoke_test.py
 python tests/lyrics_test.py
 python tests/tags_test.py
+python tests/android_support_test.py
 ```
 
 Estas pruebas validan sintaxis, estructura, integraciones principales y, desde 2.4.0, que las paletas de color (temas y personalizados) mantengan contraste legible. La ejecución visual, audio y cámara requieren una máquina con Kivy instalado y deben probarse en el dispositivo de destino.

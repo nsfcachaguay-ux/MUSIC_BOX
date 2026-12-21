@@ -9,7 +9,7 @@ version = 2.5.1
 requirements = python3==3.13.9,hostpython3==3.13.9,kivy==2.3.2,plyer>=2.1.0,ffpyplayer>=4.5.0,requests>=2.32.0,certifi>=2024.8.30
 orientation = portrait
 fullscreen = 0
-android.permissions = INTERNET,READ_MEDIA_AUDIO,READ_MEDIA_IMAGES,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,CAMERA,FOREGROUND_SERVICE,FOREGROUND_SERVICE_MEDIA_PLAYBACK,WAKE_LOCK
+android.permissions = INTERNET,CAMERA,FOREGROUND_SERVICE,FOREGROUND_SERVICE_MEDIA_PLAYBACK,WAKE_LOCK
 android.api = 35
 android.minapi = 23
 android.ndk = 27c

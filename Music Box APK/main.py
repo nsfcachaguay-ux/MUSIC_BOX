@@ -35,6 +35,7 @@ import mimetypes
 import hashlib, hmac, json, os, threading, time, uuid, shutil, webbrowser, random
 import requests
 from concurrent.futures import ThreadPoolExecutor
+from musicbox.android_support import copy_android_documents, load_android_sound, pick_android_documents
 from musicbox.theme import (CLASSIC, CUSTOM_NAME, DEFAULT_LEVEL, DEFAULT_THEME, PRESET_HUES, THEME_NAMES,
                             build_palette, hsv, resolve_theme, theme_label)
 from musicbox.lyrics import (
@@ -49,7 +50,11 @@ import bisect
 from kivy.utils import platform
     
 BASE = Path(__file__).resolve().parent
-DATA = Path(os.environ.get('MUSICBOX_DATA', str(BASE / 'data')))
+if platform == 'android':
+    from musicbox.android_support import android_data_directory
+    DATA = android_data_directory()
+else:
+    DATA = Path(os.environ.get('MUSICBOX_DATA', str(BASE / 'data')))
 CACHE = DATA / 'cache'
 LOCAL_MUSIC = DATA / 'music'
 PROFILE_IMAGES = DATA / 'profile_images'
@@ -272,6 +277,9 @@ class MusicPlayer:
         if self.sound:
             try: self.sound.stop()
             except Exception: pass
+            try:
+                if hasattr(self.sound, 'release'): self.sound.release()
+            except Exception: pass
         self.sound = None; self.track = track; self.loading = True
         self.playing = False; self.position = 0.0; self.on_change()
         def worker():
@@ -288,9 +296,13 @@ class MusicPlayer:
                         temp_path = path.with_suffix(path.suffix + '.part')
                         with urlopen(req, timeout=20) as r: temp_path.write_bytes(r.read())
                         temp_path.replace(path)
+                prepared_sound = load_android_sound(path) if platform == 'android' else None
                 def ready(_dt):
-                    if generation != self._generation: return
-                    self.sound = SoundLoader.load(str(path)); self.loading = False
+                    if generation != self._generation:
+                        if prepared_sound is not None: prepared_sound.release()
+                        return
+                    self.sound = prepared_sound if prepared_sound is not None else SoundLoader.load(str(path))
+                    self.loading = False
                     if self.sound:
                         self.sound.volume = 0.0 if self.muted else self.volume
                         try:
@@ -672,16 +684,7 @@ class MusicBoxApp(App):
             return
         try:
             from android.permissions import request_permissions
-            from jnius import autoclass
-            sdk = autoclass('android.os.Build$VERSION').SDK_INT
-            permissions = ['android.permission.CAMERA']
-            if sdk >= 33:
-                permissions.append('android.permission.READ_MEDIA_IMAGES')
-            else:
-                permissions.append('android.permission.READ_EXTERNAL_STORAGE')
-                if sdk <= 28:
-                    permissions.append('android.permission.WRITE_EXTERNAL_STORAGE')
-            request_permissions(permissions)
+            request_permissions(['android.permission.CAMERA'])
         except Exception as exc:
             self.notify('No se pudieron solicitar los permisos de Android: ' + str(exc))
 
@@ -1721,6 +1724,22 @@ class ProfileScreen(BaseScreen):
         box.add_widget(Action('ELEGIR DE LA GALERÍA',lambda:(pop.dismiss(),self.choose_photo()),height=48))
         box.add_widget(Action('TOMAR UNA FOTO',lambda:(pop.dismiss(),self.camera_photo()),fill=PANEL2,height=48))
         box.add_widget(Action('QUITAR FOTO',lambda:(pop.dismiss(),self.remove_photo()),fill=PANEL2,height=44)); pop.open()
+    def _pick_android_documents(self, mime_type, multiple, destination, extensions, on_copied):
+        def selected(uris):
+            if not uris: return
+            future = submit_worker(lambda: copy_android_documents(uris, destination, extensions))
+            def finished(done):
+                try:
+                    result = done.result()
+                except Exception as exc:
+                    Clock.schedule_once(lambda _dt:self.app.notify(f'No se pudieron importar los archivos: {exc}'), 0)
+                    return
+                Clock.schedule_once(lambda _dt:on_copied(*result), 0)
+            future.add_done_callback(finished)
+        try:
+            pick_android_documents(mime_type, multiple, selected)
+        except Exception as exc:
+            self.app.notify(f'No se pudo abrir el selector de archivos de Android: {exc}')
     def choose_photo(self, start_path=None):
         if platform == 'android':
             self._choose_android_photo()
@@ -1983,6 +2002,17 @@ class ProfileScreen(BaseScreen):
         box.add_widget(Action('INICIAR SESIÓN' if existing else 'REGISTRARME',submit,height=44)); pop.open()
     def logout(self): self.app.logged_in=False; self.refresh(); self.app.notify('Sesión cerrada. Tus datos siguen guardados en este dispositivo.')
     def import_music(self):
+        if platform == 'android':
+            extensions={'.mp3','.wav','.ogg','.m4a','.lrc','.txt'}
+            def imported(copied, skipped, errors):
+                songs=sum(path.suffix.lower() in {'.mp3','.wav','.ogg','.m4a'} for path in copied)
+                self.refresh()
+                message=f'{songs} canción(es) y {len(copied)-songs} letra(s) importada(s).'
+                if errors: message += ' No se pudieron importar algunos archivos: ' + errors[0]
+                elif not copied: message='No se seleccionaron archivos de audio o letras compatibles.'
+                self.app.notify(message)
+            self._pick_android_documents('*/*',True,LOCAL_MUSIC,extensions,imported)
+            return
         try:
             from kivy.uix.filechooser import FileChooserListView
             chooser=FileChooserListView(path=str(Path.home()),filters=['*.mp3','*.wav','*.ogg','*.m4a','*.lrc'],dirselect=False,multiselect=True)
