@@ -141,6 +141,113 @@ def defaults():
     return {'favorites': [], 'recent': [], 'playlists': {'Mis canciones': []}, 'user': None, 'guest_profile': {}, 'selected_artists': [], 'home_mode': 'Para ti', 'language': 'Español', 'play_counts': {}, 'artist_play_counts': {}, 'theme': dict(DEFAULT_THEME), 'lyrics_offsets': {}}
 
 
+def _android_copy_uri(uri, directory, allowed_extensions, fixed_basename=None):
+    """Copia un documento SAF al almacenamiento privado de la aplicación."""
+    from jnius import autoclass
+
+    activity = autoclass('org.kivy.android.PythonActivity').mActivity
+    resolver = activity.getContentResolver()
+    openable_columns = autoclass('android.provider.OpenableColumns')
+    cursor = resolver.query(uri, None, None, None, None)
+    name = ''
+    if cursor:
+        try:
+            if cursor.moveToFirst():
+                column = cursor.getColumnIndex(openable_columns.DISPLAY_NAME)
+                if column >= 0:
+                    name = str(cursor.getString(column))
+        finally:
+            cursor.close()
+    name = name or str(uri.getLastPathSegment() or 'seleccionado')
+    name = Path(name.replace('\\', '/')).name
+    suffix = Path(name).suffix.lower()
+    if not suffix:
+        mime_type = str(resolver.getType(uri) or '')
+        suffix = {
+            'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp',
+            'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'audio/wav': '.wav',
+            'audio/x-wav': '.wav', 'audio/ogg': '.ogg',
+        }.get(mime_type, '')
+    if suffix not in allowed_extensions:
+        raise ValueError(f'Formato no compatible: {name}')
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    if fixed_basename:
+        destination = directory / f'{fixed_basename}{suffix}'
+    else:
+        safe_name = ''.join(c for c in name if c.isalnum() or c in '._- ') or f'seleccionado{suffix}'
+        destination = directory / safe_name
+        stem, extension = destination.stem, destination.suffix
+        index = 2
+        while destination.exists():
+            destination = directory / f'{stem} ({index}){extension}'
+            index += 1
+
+    source = resolver.openFileDescriptor(uri, 'r')
+    if source is None:
+        raise OSError('Android no pudo leer el archivo seleccionado.')
+    temporary = destination.with_name(destination.name + f'.{uuid.uuid4().hex}.part')
+    try:
+        with os.fdopen(source.detachFd(), 'rb') as input_stream, temporary.open('wb') as output:
+            shutil.copyfileobj(input_stream, output, 8192)
+        temporary.replace(destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return destination
+
+
+def _android_pick_documents(mime_type, allowed_extensions, multiple, directory, callback,
+                            fixed_basename=None):
+    """Abre el selector SAF; no requiere permisos generales de almacenamiento."""
+    from android import activity
+    from jnius import autoclass
+
+    Intent = autoclass('android.content.Intent')
+    Activity = autoclass('android.app.Activity')
+    PythonActivity = autoclass('org.kivy.android.PythonActivity')
+    request_code = random.randint(0x1000, 0xFFFE)
+
+    def on_activity_result(code, result, data):
+        if int(code) != request_code:
+            return
+        activity.unbind(on_activity_result=on_activity_result)
+        if int(result) != Activity.RESULT_OK or data is None:
+            return
+        uris = []
+        clip = data.getClipData()
+        if clip is not None:
+            uris = [clip.getItemAt(index).getUri() for index in range(clip.getItemCount())]
+        else:
+            uri = data.getData()
+            if uri is not None:
+                uris = [uri]
+
+        def copy_selected():
+            copied, errors = [], []
+            for uri in uris:
+                try:
+                    copied.append(_android_copy_uri(uri, directory, allowed_extensions, fixed_basename))
+                except Exception as exc:
+                    errors.append(str(exc))
+            Clock.schedule_once(lambda _dt: callback(copied, errors), 0)
+
+        submit_worker(copy_selected)
+
+    intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+    intent.setType(mime_type)
+    intent.addCategory(Intent.CATEGORY_OPENABLE)
+    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+    activity.bind(on_activity_result=on_activity_result)
+    try:
+        PythonActivity.mActivity.startActivityForResult(intent, request_code)
+    except Exception:
+        activity.unbind(on_activity_result=on_activity_result)
+        raise
+
+
 def load_data():
     if STORE.exists('app'):
         data = defaults(); data.update(STORE.get('app')); return data
@@ -1685,6 +1792,21 @@ class ProfileScreen(BaseScreen):
         box.add_widget(Action('TOMAR UNA FOTO',lambda:(pop.dismiss(),self.camera_photo()),fill=PANEL2,height=48))
         box.add_widget(Action('QUITAR FOTO',lambda:(pop.dismiss(),self.remove_photo()),fill=PANEL2,height=44)); pop.open()
     def choose_photo(self, start_path=None):
+        if platform == 'android':
+            def selected(paths, errors):
+                if paths:
+                    self._set_avatar(str(paths[0]))
+                elif errors:
+                    self.app.notify('No se pudo importar la fotografía: ' + errors[0])
+
+            try:
+                _android_pick_documents(
+                    'image/*', {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'},
+                    False, PROFILE_IMAGES, selected, fixed_basename='profile_photo'
+                )
+            except Exception as exc:
+                self.app.notify(f'No se pudo abrir la galería: {exc}')
+            return
         try:
             from kivy.uix.filechooser import FileChooserIconView
             pictures=Path.home() / 'Pictures'
@@ -1704,14 +1826,21 @@ class ProfileScreen(BaseScreen):
         if platform == 'android':
             try:
                 from android.permissions import request_permissions, Permission
-                request_permissions(
-                    [Permission.CAMERA],
-                    lambda permissions, grants: Clock.schedule_once(
-                        lambda _dt: self._capture_android_photo()
-                        if grants and grants[0]
-                        else self.app.notify('Se necesita permiso de cámara para tomar la foto.'), 0
-                    )
-                )
+                from jnius import autoclass
+                Build = autoclass('android.os.Build')
+                permissions = [Permission.CAMERA]
+                if int(Build.VERSION.SDK_INT) < 29:
+                    permissions.append(Permission.WRITE_EXTERNAL_STORAGE)
+
+                def permission_result(_permissions, grants):
+                    if grants and all(grants):
+                        Clock.schedule_once(lambda _dt: self._capture_android_photo(), 0)
+                    else:
+                        Clock.schedule_once(
+                            lambda _dt: self.app.notify('Se necesitan permisos de cámara para tomar la foto.'), 0
+                        )
+
+                request_permissions(permissions, permission_result)
                 return
             except Exception as exc:
                 self.app.notify('No se pudo solicitar el permiso de cámara: ' + str(exc))
@@ -1719,20 +1848,69 @@ class ProfileScreen(BaseScreen):
         self._open_desktop_camera()
 
     def _capture_android_photo(self):
-        """Usa el selector/capturador nativo de Android mediante Plyer."""
+        """Captura en resolución completa mediante una URI MediaStore compatible con Android 7+."""
         try:
-            from plyer import camera as plyer_camera
-            dest = PROFILE_IMAGES / f'profile_camera_{int(time.time() * 1000)}.jpg'
-            def completed(_path):
-                def finish(_dt):
-                    if dest.is_file() and dest.stat().st_size > 0:
-                        self._set_avatar(str(dest))
-                    else:
-                        self.app.notify('La cámara se cerró sin guardar una fotografía.')
-                Clock.schedule_once(finish, 0)
-            plyer_camera.take_picture(filename=str(dest), on_complete=completed)
+            from android import activity
+            from jnius import autoclass, cast
+
+            Intent = autoclass('android.content.Intent')
+            ClipData = autoclass('android.content.ClipData')
+            ContentValues = autoclass('android.content.ContentValues')
+            MediaStore = autoclass('android.provider.MediaStore')
+            PythonActivity = autoclass('org.kivy.android.PythonActivity')
+            Build = autoclass('android.os.Build')
+            resolver = PythonActivity.mActivity.getContentResolver()
+            name = f'musicbox_camera_{int(time.time() * 1000)}.jpg'
+            values = ContentValues()
+            values.put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            values.put(MediaStore.Images.Media.MIME_TYPE, 'image/jpeg')
+            if int(Build.VERSION.SDK_INT) >= 29:
+                values.put('relative_path', 'Pictures/Music Box')
+            uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            if uri is None:
+                raise OSError('Android no pudo preparar el archivo de fotografía.')
+
+            request_code = random.randint(0x1000, 0xFFFE)
+
+            def on_activity_result(code, result, _data):
+                if int(code) != request_code:
+                    return
+                activity.unbind(on_activity_result=on_activity_result)
+
+                def finish_capture():
+                    try:
+                        if int(result) != autoclass('android.app.Activity').RESULT_OK:
+                            return
+                        dest = _android_copy_uri(
+                            uri, PROFILE_IMAGES, {'.jpg', '.jpeg'},
+                            fixed_basename=f'profile_camera_{int(time.time() * 1000)}'
+                        )
+                        if dest.stat().st_size == 0:
+                            raise OSError('La cámara no guardó ninguna imagen.')
+                        Clock.schedule_once(lambda _dt: self._set_avatar(str(dest)), 0)
+                    except Exception as exc:
+                        error = str(exc)
+                        Clock.schedule_once(
+                            lambda _dt: self.app.notify('No se pudo guardar la fotografía: ' + error), 0
+                        )
+                    finally:
+                        resolver.delete(uri, None, None)
+
+                submit_worker(finish_capture)
+
+            intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, cast('android.os.Parcelable', uri))
+            intent.setClipData(ClipData.newRawUri('Music Box photo', uri))
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            activity.bind(on_activity_result=on_activity_result)
+            try:
+                PythonActivity.mActivity.startActivityForResult(intent, request_code)
+            except Exception:
+                activity.unbind(on_activity_result=on_activity_result)
+                resolver.delete(uri, None, None)
+                raise
         except Exception as exc:
-            self.app.notify('No se pudo abrir la cámara de Android. Comprueba que Plyer esté instalado y que el dispositivo tenga cámara. ' + str(exc))
+            self.app.notify('No se pudo abrir la cámara de Android. Comprueba que el dispositivo tenga una cámara disponible. ' + str(exc))
 
     def _open_desktop_camera(self):
         """Vista previa de cámara para Windows/Linux usando OpenCV opcional."""
@@ -1877,6 +2055,26 @@ class ProfileScreen(BaseScreen):
         box.add_widget(Action('INICIAR SESIÓN' if existing else 'REGISTRARME',submit,height=44)); pop.open()
     def logout(self): self.app.logged_in=False; self.refresh(); self.app.notify('Sesión cerrada. Tus datos siguen guardados en este dispositivo.')
     def import_music(self):
+        if platform == 'android':
+            def imported(paths, errors):
+                count = sum(path.suffix.lower() != '.lrc' for path in paths)
+                if paths:
+                    message = f'{count} canción(es) importada(s).'
+                    if errors:
+                        message += ' Algunos archivos no se importaron: ' + errors[0]
+                    self.app.notify(message)
+                    self.refresh()
+                elif errors:
+                    self.app.notify('No se pudieron importar los archivos: ' + errors[0])
+
+            try:
+                _android_pick_documents(
+                    '*/*', {'.mp3', '.wav', '.ogg', '.m4a', '.lrc'},
+                    True, LOCAL_MUSIC, imported
+                )
+            except Exception as exc:
+                self.app.notify(f'No se pudo abrir el selector: {exc}')
+            return
         try:
             from kivy.uix.filechooser import FileChooserListView
             chooser=FileChooserListView(path=str(Path.home()),filters=['*.mp3','*.wav','*.ogg','*.m4a','*.lrc'],dirselect=False,multiselect=True)
