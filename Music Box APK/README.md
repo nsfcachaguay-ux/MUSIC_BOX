@@ -89,13 +89,13 @@ python main.py
 
 ## Android
 
-El proyecto incluye `buildozer.spec` con permisos de Internet, archivos multimedia y cámara. Desde Linux/WSL con Buildozer instalado:
+El proyecto incluye `buildozer.spec` con ffpyplayer para el audio, permisos de Internet, archivos multimedia y cámara. Al iniciar se solicitan los permisos de cámara e imágenes adecuados a la versión de Android. La galería abre el selector de documentos del sistema (compatible con almacenamiento limitado); las fotos elegidas se copian al almacenamiento privado de Music Box. Plyer usa la cámara nativa. Las canciones MP3 y M4A locales muestran sus etiquetas y carátulas incrustadas cuando existen.
 
 ```bash
 buildozer android debug
 ```
 
-La cámara usa el capturador nativo de Android mediante Plyer (permiso CAMERA en tiempo de ejecución). En Windows/Linux de escritorio utiliza una vista previa OpenCV y permite capturar directamente desde la ventana de Music Box. En Windows, `requirements.txt` instala OpenCV automáticamente; en Android, Buildozer incluye Plyer. La cámara física debe estar conectada y no estar bloqueada por otra aplicación.
+La cámara usa el capturador nativo de Android mediante Plyer. En Windows/Linux de escritorio utiliza una vista previa OpenCV y permite capturar directamente desde la ventana de Music Box. En Windows, `requirements.txt` instala OpenCV automáticamente; en Android, Buildozer incluye Plyer y ffpyplayer. La cámara física debe estar disponible y no estar bloqueada por otra aplicación.
 
 ## Datos y actualización
 

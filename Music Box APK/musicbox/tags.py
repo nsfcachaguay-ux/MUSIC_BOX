@@ -9,8 +9,10 @@ from pathlib import Path
 
 MAX_TEXT_FRAME = 64 * 1024          # tamaño máximo de un campo de texto
 MAX_TAG_BYTES = 16 * 1024 * 1024    # tope para etiquetas con "unsynchronisation"
+MAX_CACHED_ARTWORK = 1024 * 1024
 _FIELDS = ('title', 'artist', 'album')
 _CACHE = {}
+_ARTWORK_CACHE = {}
 
 
 def read_tags(path):
@@ -43,6 +45,144 @@ def read_tags(path):
         _CACHE.clear()
     _CACHE[cache_key] = dict(tags)
     return tags
+
+
+def read_artwork(path):
+    """Devuelve los bytes de la portada incrustada en MP3 o M4A, si existe."""
+    try:
+        file_path = Path(path)
+        stat = file_path.stat()
+        cache_key = (str(file_path), stat.st_mtime_ns, stat.st_size)
+        if cache_key in _ARTWORK_CACHE:
+            return _ARTWORK_CACHE[cache_key]
+        with open(file_path, 'rb') as handle:
+            head = handle.read(12)
+            if head[:3] == b'ID3':
+                artwork = _id3_artwork(handle)
+            elif head[4:8] == b'ftyp':
+                artwork = _mp4_artwork(handle, stat.st_size)
+            else:
+                artwork = None
+    except (OSError, ValueError, struct.error, IndexError, OverflowError):
+        return None
+    if len(_ARTWORK_CACHE) > 32:
+        _ARTWORK_CACHE.clear()
+    if artwork is None or len(artwork) <= MAX_CACHED_ARTWORK:
+        _ARTWORK_CACHE[cache_key] = artwork
+    return artwork
+
+
+def _id3_artwork(handle):
+    handle.seek(0)
+    header = handle.read(10)
+    if len(header) < 10 or header[:3] != b'ID3':
+        return None
+    major, flags, size = header[3], header[5], _synchsafe(header[6:10])
+    if major not in (2, 3, 4) or size > MAX_TAG_BYTES:
+        return None
+    if flags & 0x40 and major in (3, 4):
+        extended_raw = handle.read(4)
+        if len(extended_raw) != 4:
+            return None
+        extended = _synchsafe(extended_raw) if major == 4 else int.from_bytes(extended_raw, 'big') + 4
+        handle.seek(max(0, extended - 4), 1)
+        consumed = max(extended, 4)
+    else:
+        consumed = 0
+    frame_header = 6 if major == 2 else 10
+    while consumed + frame_header <= size:
+        frame = handle.read(frame_header)
+        if len(frame) < frame_header or frame[0] == 0:
+            break
+        frame_id = frame[:3] if major == 2 else frame[:4]
+        frame_size = (int.from_bytes(frame[3:6], 'big') if major == 2 else
+                      _synchsafe(frame[4:8]) if major == 4 else int.from_bytes(frame[4:8], 'big'))
+        frame_flags = frame[8:10] if major > 2 else b'\0\0'
+        consumed += frame_header + frame_size
+        if frame_size <= 0 or frame_size > MAX_TAG_BYTES:
+            break
+        if frame_id not in (b'APIC', b'PIC'):
+            handle.seek(frame_size, 1)
+            continue
+        if (major == 3 and frame_flags[1] & 0xC0) or (major == 4 and frame_flags[1] & 0x0C):
+            handle.seek(frame_size, 1)
+            continue
+        body = handle.read(frame_size)
+        if major == 4 and frame_flags[1] & 0x02 or flags & 0x80:
+            body = body.replace(b'\xff\x00', b'\xff')
+        if not body:
+            return None
+        encoding = body[0]
+        position = 1
+        if frame_id == b'PIC':
+            if len(body) < 5:
+                return None
+            position += 3
+        else:
+            mime_end = body.find(b'\0', position)
+            if mime_end < 0:
+                return None
+            position = mime_end + 1
+        if position >= len(body):
+            return None
+        position += 1  # picture type
+        terminator = b'\0\0' if encoding in (1, 2) else b'\0'
+        desc_end = body.find(terminator, position)
+        if desc_end < 0:
+            return None
+        image_start = desc_end + len(terminator)
+        image = body[image_start:]
+        return image or None
+    return None
+
+
+def _mp4_artwork(handle, file_size):
+    def atoms(start, end):
+        position = start
+        while position + 8 <= end:
+            handle.seek(position)
+            header = handle.read(8)
+            if len(header) < 8:
+                return
+            size, kind, header_len = int.from_bytes(header[:4], 'big'), header[4:8], 8
+            if size == 1:
+                extended = handle.read(8)
+                if len(extended) != 8:
+                    return
+                size, header_len = int.from_bytes(extended, 'big'), 16
+            elif size == 0:
+                size = end - position
+            if size < header_len:
+                return
+            atom_end = min(position + size, end)
+            yield kind, position + header_len, atom_end
+            position += size
+
+    def find(path, start, end):
+        for kind, content_start, content_end in atoms(start, end):
+            if kind != path[0]:
+                continue
+            if len(path) == 1:
+                return content_start, content_end
+            child_start = content_start + (4 if kind == b'meta' else 0)
+            result = find(path[1:], child_start, content_end)
+            if result:
+                return result
+        return None
+
+    ilst = find((b'moov', b'udta', b'meta', b'ilst'), 0, file_size)
+    if not ilst:
+        return None
+    for kind, start, end in atoms(*ilst):
+        if kind != b'covr':
+            continue
+        for sub_kind, data_start, data_end in atoms(start, end):
+            if sub_kind != b'data' or not 16 < data_end - data_start <= MAX_TAG_BYTES:
+                continue
+            handle.seek(data_start + 8)
+            image = handle.read(data_end - data_start - 8)
+            return image or None
+    return None
 
 
 # ----------------------------------------------------------------------------- texto

@@ -31,7 +31,9 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from urllib.error import URLError, HTTPError
+import mimetypes
 import hashlib, hmac, json, os, threading, time, uuid, shutil, webbrowser, random
+import requests
 from concurrent.futures import ThreadPoolExecutor
 from musicbox.theme import (CLASSIC, CUSTOM_NAME, DEFAULT_LEVEL, DEFAULT_THEME, PRESET_HUES, THEME_NAMES,
                             build_palette, hsv, resolve_theme, theme_label)
@@ -39,6 +41,7 @@ from musicbox.lyrics import (
     LyricsCache, current_index, is_preview, local_candidates, lookup, plain_lines,
     search_candidates, track_key, track_queries, track_query
 )
+from musicbox.tags import read_artwork, read_tags
 
 import bisect
 from kivy.utils import platform
@@ -125,16 +128,28 @@ def cached_json(url, ttl=600, timeout=12):
 
 LYRICS_CACHE = LyricsCache(DATA / 'lyrics')
 
+def local_artwork(path):
+    """Extrae una carátula incrustada y devuelve su ruta en la caché local."""
+    data = read_artwork(path)
+    if not data:
+        return ''
+    suffix = ('.png' if data.startswith(b'\x89PNG\r\n\x1a\n') else
+              '.webp' if data.startswith(b'RIFF') and data[8:12] == b'WEBP' else '.jpg')
+    target = CACHE / ('cover_' + hashlib.sha256(data).hexdigest() + suffix)
+    if not target.is_file():
+        temp = target.with_suffix(target.suffix + '.tmp')
+        temp.write_bytes(data)
+        temp.replace(target)
+    return str(target)
+
 
 def lrclib_fetch(url, timeout=12):
     """Consulta LRCLIB. Devuelve None si no existe (404); lanza error si no hay conexión."""
-    req = Request(url, headers={'User-Agent': 'MusicBox/2.5.1 (reproductor Kivy)'})
-    try:
-        with urlopen(req, timeout=timeout) as response:
-            return json.loads(response.read().decode('utf-8'))
-    except HTTPError as exc:
-        if exc.code == 404: return None
-        raise
+    response = requests.get(url, headers={'User-Agent': 'MusicBox/2.5.1 (reproductor Kivy)'}, timeout=timeout)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return response.json()
 
 
 def defaults():
@@ -651,6 +666,25 @@ class IconButton(Button):
 
 class MusicBoxApp(App):
     title = 'Music Box'
+
+    def on_start(self):
+        if platform != 'android':
+            return
+        try:
+            from android.permissions import request_permissions
+            from jnius import autoclass
+            sdk = autoclass('android.os.Build$VERSION').SDK_INT
+            permissions = ['android.permission.CAMERA']
+            if sdk >= 33:
+                permissions.append('android.permission.READ_MEDIA_IMAGES')
+            else:
+                permissions.append('android.permission.READ_EXTERNAL_STORAGE')
+                if sdk <= 28:
+                    permissions.append('android.permission.WRITE_EXTERNAL_STORAGE')
+            request_permissions(permissions)
+        except Exception as exc:
+            self.notify('No se pudieron solicitar los permisos de Android: ' + str(exc))
+
     def build(self):
         self.data=load_data(); apply_theme(self.data.get('theme')); Window.clearcolor = BG
         self.logged_in=bool(self.data.get('user')); self.player=MusicPlayer(self.refresh_player)
@@ -1500,7 +1534,10 @@ class LibraryScreen(BaseScreen):
         for path in sorted(LOCAL_MUSIC.iterdir()):
             if path.is_file() and path.suffix.lower() in ('.mp3','.wav','.ogg','.m4a'):
                 candidates=local_candidates(path); artist,title=candidates[0] if candidates else ('',path.stem)
-                local_files.append({'id':'local-'+path.name,'title':title or path.stem,'artist':artist or 'Archivo local','path':str(path),'source':'local'})
+                tags=read_tags(path)
+                local_files.append({'id':'local-'+path.name,'title':tags['title'] or title or path.stem,
+                    'artist':tags['artist'] or artist or 'Archivo local','album':tags['album'],
+                    'artwork':local_artwork(path),'path':str(path),'source':'local'})
         if local_files:
             for track in local_files: self.track_row(track)
         else: self.card('Sin archivos locales','Importa canciones desde tu perfil.')
@@ -1685,6 +1722,9 @@ class ProfileScreen(BaseScreen):
         box.add_widget(Action('TOMAR UNA FOTO',lambda:(pop.dismiss(),self.camera_photo()),fill=PANEL2,height=48))
         box.add_widget(Action('QUITAR FOTO',lambda:(pop.dismiss(),self.remove_photo()),fill=PANEL2,height=44)); pop.open()
     def choose_photo(self, start_path=None):
+        if platform == 'android':
+            self._choose_android_photo()
+            return
         try:
             from kivy.uix.filechooser import FileChooserIconView
             pictures=Path.home() / 'Pictures'
@@ -1699,13 +1739,79 @@ class ProfileScreen(BaseScreen):
                 shutil.copy2(src,dest); self._set_avatar(str(dest)); pop.dismiss()
             box.add_widget(Action('USAR ESTA FOTO',apply,height=48)); pop.open()
         except Exception as exc: self.app.notify(f'No se pudo abrir la galería: {exc}')
+
+    def _choose_android_photo(self):
+        """Abre el selector de imágenes del sistema sin depender de rutas compartidas."""
+        try:
+            from android import activity
+            from jnius import autoclass
+            intent_class = autoclass('android.content.Intent')
+            python_activity = autoclass('org.kivy.android.PythonActivity')
+            intent = intent_class(intent_class.ACTION_OPEN_DOCUMENT)
+            intent.addCategory(intent_class.CATEGORY_OPENABLE)
+            intent.setType('image/*')
+            intent.addFlags(intent_class.FLAG_GRANT_READ_URI_PERMISSION)
+            self._photo_picker_activity = activity
+            activity.bind(on_activity_result=self._on_android_photo_result)
+            python_activity.mActivity.startActivityForResult(intent, 7412)
+        except Exception as exc:
+            try:
+                self._photo_picker_activity.unbind(on_activity_result=self._on_android_photo_result)
+            except Exception:
+                pass
+            self._photo_picker_activity = None
+            self.app.notify('No se pudo abrir la galería de Android: ' + str(exc))
+
+    def _on_android_photo_result(self, request_code, result_code, intent):
+        if request_code != 7412:
+            return
+        activity = self._photo_picker_activity
+        self._photo_picker_activity = None
+        if activity:
+            activity.unbind(on_activity_result=self._on_android_photo_result)
+        if result_code != -1 or intent is None:
+            return
+        temp = None
+        try:
+            from jnius import autoclass, jarray
+            python_activity = autoclass('org.kivy.android.PythonActivity')
+            uri = intent.getData()
+            resolver = python_activity.mActivity.getContentResolver()
+            stream = resolver.openInputStream(uri)
+            if stream is None:
+                raise OSError('Android no pudo leer la imagen seleccionada.')
+            mime = str(resolver.getType(uri) or '')
+            suffix = mimetypes.guess_extension(mime) or '.jpg'
+            if suffix not in ('.jpg', '.jpeg', '.png', '.webp'):
+                suffix = '.jpg'
+            dest = PROFILE_IMAGES / f'profile_photo_{int(time.time() * 1000)}{suffix}'
+            temp = dest.with_suffix(dest.suffix + '.part')
+            buffer = jarray('b')([0] * 8192)
+            try:
+                with open(temp, 'wb') as output:
+                    while True:
+                        count = stream.read(buffer)
+                        if count < 0:
+                            break
+                        output.write(bytes(value & 0xff for value in buffer[:count]))
+            finally:
+                stream.close()
+            if not temp.is_file() or temp.stat().st_size == 0:
+                temp.unlink(missing_ok=True)
+                raise OSError('La imagen seleccionada está vacía.')
+            temp.replace(dest)
+            self._set_avatar(str(dest))
+        except Exception as exc:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+            self.app.notify('No se pudo guardar la imagen seleccionada: ' + str(exc))
     def camera_photo(self):
         """Abre la cámara nativa en Android y una vista previa OpenCV en escritorio."""
         if platform == 'android':
             try:
-                from android.permissions import request_permissions, Permission
+                from android.permissions import request_permissions
                 request_permissions(
-                    [Permission.CAMERA],
+                    ['android.permission.CAMERA'],
                     lambda permissions, grants: Clock.schedule_once(
                         lambda _dt: self._capture_android_photo()
                         if grants and grants[0]

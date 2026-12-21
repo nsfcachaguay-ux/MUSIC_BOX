@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
-from musicbox.tags import read_tags
+from musicbox.tags import read_artwork, read_tags
 
 EMPTY = {'title': '', 'artist': '', 'album': ''}
 from audio_fixtures import AUDIO, frame, id3, synchsafe
@@ -30,6 +30,23 @@ with tempfile.TemporaryDirectory() as tmp:
     # ID3v2.4 UTF-8
     t = read_tags(write('a.mp3', id3([frame('TIT2', 'Dynamite'), frame('TPE1', 'BTS'), frame('TALB', 'BE')]) + AUDIO))
     check(t == {'title': 'Dynamite', 'artist': 'BTS', 'album': 'BE'}, f'v2.4 utf8 {t}')
+
+    # Portadas incrustadas en ID3/APIC y MP4/covr.
+    png = b'\x89PNG\r\n\x1a\nportada'
+    apic_body = b'\x03image/png\x00\x03\x00' + png
+    apic = b'APIC' + synchsafe(len(apic_body)) + b'\x00\x00' + apic_body
+    mp3 = write('cover.mp3', id3([apic]) + AUDIO)
+    check(read_artwork(mp3) == png, 'portada APIC')
+    check(read_artwork(write('broken_cover.mp3', b'ID3\x04\x00\x40\x00\x00\x00\x04')) is None,
+          'portada ID3 truncada')
+
+    def atom(kind, content):
+        return (len(content) + 8).to_bytes(4, 'big') + kind + content
+    data = atom(b'data', (14).to_bytes(4, 'big') + b'\x00' * 4 + png)
+    ilst = atom(b'ilst', atom(b'covr', data))
+    meta = atom(b'meta', b'\x00' * 4 + ilst)
+    m4a = write('cover.m4a', atom(b'ftyp', b'M4A ') + atom(b'moov', atom(b'udta', meta)))
+    check(read_artwork(m4a) == png, 'portada MP4 covr')
 
     # ID3v2.3 UTF-16 con BOM y acentos
     t = read_tags(write('b.mp3', id3([frame('TIT2', 'Canción ñandú', 1, 3), frame('TPE1', 'Dúo', 1, 3)], major=3) + AUDIO))
