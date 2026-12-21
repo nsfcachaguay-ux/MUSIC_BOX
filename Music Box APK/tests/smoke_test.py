@@ -65,12 +65,20 @@ assert 'if not getattr(self, \'_seeking\', False)' in source
 assert "temp_path.replace(path)" in source
 print('OK: optimizaciones de caché, concurrencia, navegación, mini reproductor y renderizado incremental verificadas estáticamente.')
 
-# Cámara: rutas específicas para Android y escritorio, con guardado persistente.
-assert 'from plyer import camera as plyer_camera' in source
+# Cámara y selector: SAF evita rutas de escritorio y permisos amplios para imágenes/audio.
+assert 'Intent.ACTION_OPEN_DOCUMENT' in source
+assert 'MediaStore.ACTION_IMAGE_CAPTURE' in source
+assert 'android.permissions import request_permissions, Permission' in source
+assert 'Permission.CAMERA' in source
+assert '_android_copy_uri' in source
 assert 'cv2.VideoCapture' in source and 'cv2.imwrite' in source
-assert "dest = PROFILE_IMAGES / f'profile_camera_{int(time.time() * 1000)}.jpg'" in source
-assert 'release_camera' in source
-print('OK: integraciones de cámara Android/escritorio y persistencia de fotografía verificadas estáticamente.')
+spec = (ROOT / 'buildozer.spec').read_text(encoding='utf-8')
+for permission in ['INTERNET', 'CAMERA', 'READ_EXTERNAL_STORAGE', 'WRITE_EXTERNAL_STORAGE',
+                   'READ_MEDIA_IMAGES', 'READ_MEDIA_AUDIO', 'READ_MEDIA_VISUAL_USER_SELECTED',
+                   'WAKE_LOCK', 'FOREGROUND_SERVICE_MEDIA_PLAYBACK']:
+    assert permission in spec, f'Falta permiso Android: {permission}'
+assert 'ffpyplayer==4.5.1' in spec
+print('OK: captura MediaStore, selector Android SAF, permisos y motor ffpyplayer verificados.')
 
 
 # --- Versión 2.4.0: apariencia personalizable ---
