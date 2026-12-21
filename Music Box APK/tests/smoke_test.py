@@ -68,7 +68,7 @@ print('OK: optimizaciones de caché, concurrencia, navegación, mini reproductor
 # Cámara: rutas específicas para Android y escritorio, con guardado persistente.
 assert 'from plyer import camera as plyer_camera' in source
 assert 'cv2.VideoCapture' in source and 'cv2.imwrite' in source
-assert "PROFILE_IMAGES / 'profile_camera.jpg'" in source
+assert "dest = PROFILE_IMAGES / f'profile_camera_{int(time.time() * 1000)}.jpg'" in source
 assert 'release_camera' in source
 print('OK: integraciones de cámara Android/escritorio y persistencia de fotografía verificadas estáticamente.')
 
